@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.kivi_linux.Kivi</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>Kivi</name>
+  <summary>Hold a hotkey, speak, and the text is typed at the cursor</summary>
+  <description>
+    <p>An unofficial client for Sarvam's Kivi dictation service. It is not made by or affiliated with Sarvam, and you
+      need a Kivi account.</p>
+    <p>Hold the hotkey in any app, speak and release. Every dictation is also kept in a history on this computer.</p>
+    <p>For the hotkey and for pasting, the package lets the programs you run read the keyboard and send key presses.</p>
+  </description>
+  <launchable type="desktop-id">io.github.kivi_linux.Kivi.desktop</launchable>
+  <icon type="stock">io.github.kivi_linux.Kivi</icon>
+  <categories>
+    <category>Utility</category>
+    <category>Accessibility</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+</component>
