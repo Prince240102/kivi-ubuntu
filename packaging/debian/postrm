@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = remove ] && [ -d /run/udev ]; then
+    udevadm control --reload || true
+    # Removing the rule does not take back access that was already given. Drop it from every
+    # input device, then let the remaining rules (game controllers, for example) give theirs again.
+    if command -v setfacl >/dev/null; then
+        for device in /dev/uinput /dev/input/event*; do
+            [ ! -c "$device" ] || setfacl -b "$device" || true
+        done
+    fi
+    udevadm trigger --action=change --subsystem-match=misc --sysname-match=uinput || true
+    udevadm trigger --action=change --subsystem-match=input || true
+    udevadm settle --timeout=10 || true
+fi

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kivi
+GenericName=Dictation
+Comment=Hold a hotkey, speak, and the text is typed at the cursor
+Exec=kivi-linux
+Icon=io.github.kivi_linux.Kivi
+Categories=Utility;Accessibility;
+Keywords=dictation;speech;voice;microphone;transcribe;
+StartupNotify=true
+StartupWMClass=io.github.kivi_linux.Kivi

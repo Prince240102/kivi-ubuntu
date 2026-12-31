@@ -1,0 +1,4 @@
+#!/bin/sh
+# PYTHONSAFEPATH keeps "python3 -m" from importing modules out of the current directory.
+export PYTHONPATH=/usr/share/kivi-linux PYTHONSAFEPATH=1
+exec /usr/bin/python3 -m kivi.app "$@"

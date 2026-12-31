@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ] && [ -d /run/udev ]; then
+    udevadm control --reload || true
+    modprobe uinput || true
+    # Apply the rule to devices that are already there.
+    udevadm trigger --action=change --subsystem-match=misc --sysname-match=uinput || true
+    udevadm trigger --action=change --subsystem-match=input --property-match=ID_INPUT_KEYBOARD=1 || true
+    udevadm settle --timeout=10 || true
+fi
