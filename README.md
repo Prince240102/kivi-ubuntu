@@ -68,3 +68,7 @@ dictation is in the history window. If a dictation fails, its recording is kept 
 
     python3 -m kivi.app                             # run from the checkout
     python3 -m unittest tests.test_pill             # tests use a private Xvfb (xvfb, xclip, xdotool, x11-utils)
+
+To release, raise `__version__` in `kivi/__init__.py`, commit it on `main`, and run `./release.sh`. It runs the tests,
+builds the package, pushes `main` with a version tag, and creates a GitHub release with the package attached.
+`./release.sh --dry-run` stops before publishing.
