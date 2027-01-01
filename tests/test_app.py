@@ -165,7 +165,7 @@ class AppTest(unittest.TestCase):
         self.assertFalse(Path(row.audio).exists())
         self.assertEqual(self.server.takes[-1]["audio"], SECOND)
         pump(lambda: self.clipboard() == "Hello from kivi.")
-        pump(lambda: self.sent[-1] == {"state": "inserted", "text": "Copied"})
+        pump(lambda: self.sent[-1] == {"state": "inserted", "text": "Copied", "copyable": False})
 
     def test_pill_copy_button_copies_the_last_text(self):
         self.dictate()
@@ -199,6 +199,16 @@ class AppTest(unittest.TestCase):
         self.app.toggle()
         self.app.hotkey.escape()
         pump(lambda: self.app.current is None)
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_check_button_finishes(self):
+        self.app.hotkey.down()
+        pump(lambda: self.app.current)
+        self.app._on_pill({"event": "finish"})
+        self.app._on_pill({"event": "finish"})
+        self.app.hotkey.up(False)
+        pump(lambda: "inserted" in self.states())
+        pump()
         self.assertEqual(len(self.rows()), 1)
 
     def test_microphone_problem_is_shown(self):

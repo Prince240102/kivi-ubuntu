@@ -30,7 +30,7 @@ keyboard devices and pastes through `/dev/uinput`. The access is for the user lo
 Open Kivi and sign in. Then, in any app:
 
 - **Hold Ctrl+Super**, speak, and release. Change the shortcut in the preferences.
-- **Escape**, or the cross on the pill, cancels.
+- **Escape** cancels. Point at the pill for a cross that does the same, and a check mark that inserts the text.
 - **Quit** with the power button in the window, Ctrl+Q, or the menu of the icon in the top bar. Closing the window
   leaves Kivi running.
 - **Hands-free:** choose *Start dictation* in the tray menu, or run `kivi-linux --toggle`, which you can bind to a key

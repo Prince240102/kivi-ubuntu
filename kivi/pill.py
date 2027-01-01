@@ -30,32 +30,32 @@ STATES = ("listening", "transcribing", "inserted", "failed", "hidden")
 ICON = "io.github.kivi_linux.Kivi-symbolic"
 SOURCE_ICONS = Path(__file__).resolve().parent.parent / "packaging" / "icons"
 
-# The window is a fixed transparent canvas; the capsule sits at its bottom centre. Resizing an
-# X11 window together with its contents flickers, moving the capsule inside it does not.
+# The window is a fixed transparent canvas with the pill at its bottom centre. Resizing an X11 window
+# together with its contents flickers, moving the contents inside it does not.
 CANVAS_WIDTH, CANVAS_HEIGHT = 640, 140
 SHADOW = 14
-GAP = 24
-INTERIM_WIDTH = 270
-MESSAGE_WIDTH = 270
+GAP = 24                    # to the edge of the screen
+BUTTON = 32
+INSET = 6                   # from a button to the edge of the pill
+MESSAGE_WIDTH = 300
 
 FAILED_SECONDS = 2.5
 COPYABLE_SECONDS = 5        # long enough to reach the Copy button
-INSERTED_SECONDS = 0.8
-FADE_SECONDS = 0.25
+INSERTED_SECONDS = 2.5
+HOVER_SECONDS = 1.5         # a message stays at least this long after the pointer moved over it
+CROSSFADE_SECONDS = 0.2
 CLIPBOARD_WAIT_MS = 250
 
-FOREST = (0.094, 0.188, 0.059)
-CREAM = (0.914, 0.906, 0.867)
-MUTED = (0.62, 0.68, 0.57)
+BODY = (0.055, 0.058, 0.055)
+CREAM = (0.96, 0.96, 0.94)
 LEAF = (0.733, 0.851, 0.529)
-AMBER = (0.973, 0.659, 0.424)
+RED = (0.988, 0.318, 0.188)
+GRAY = (0.45, 0.46, 0.44)
 
-# The outline of a spoken word: the voice enters at the tallest bar and runs outwards from there.
-BARS = (0.2, 0.55, 1.0, 0.55, 0.3, 0.55, 0.3, 0.55, 0.3, 0.2)
-TALLEST = 2
-BAR_WIDTH, BAR_STEP, BAR_REACH = 4, 7, 15
+BARS = (0.45, 0.6, 0.8, 1.0, 0.8, 0.6, 0.45)
+BAR_WIDTH, BAR_STEP, BAR_REACH = 4, 7, 14
 BARS_WIDTH = BAR_STEP * (len(BARS) - 1) + BAR_WIDTH
-RIPPLE_FRAMES = 2           # from one bar to the next
+RIPPLE_FRAMES = 2           # from one bar to the next; the voice enters in the middle and runs outwards
 
 
 def emit(event, **fields):
@@ -167,6 +167,28 @@ def capsule_path(cr, x, y, width, height, radius):
     cr.close_path()
 
 
+class Spring:
+    """A value that moves to its target, a little beyond, and back."""
+
+    STIFFNESS, DAMPING = 380, 30
+
+    def __init__(self):
+        self.value = self.target = self.speed = 0.0
+
+    def jump(self, value):
+        self.value, self.target, self.speed = value, value, 0.0
+
+    def step(self, seconds):
+        for _ in range(4):
+            self.speed += ((self.target - self.value) * self.STIFFNESS - self.speed * self.DAMPING) * seconds / 4
+            self.value += self.speed * seconds / 4
+        if self.settled():
+            self.jump(self.target)
+
+    def settled(self):
+        return abs(self.target - self.value) < 0.004 and abs(self.speed) < 0.05
+
+
 class Pill(Gtk.Window):
     def __init__(self):
         super().__init__(type=Gtk.WindowType.POPUP, title="Kivi", accept_focus=False, focus_on_map=False,
@@ -182,19 +204,31 @@ class Pill(Gtk.Window):
         self._stays = 0.0           # how long after that it fades
         self._timer = 0
         self._tick = 0
-        self._capsule = None        # x, y, width, height, radius
+        self._stepped = 0.0
+        self._size = 44             # the height of a pill with one line
+        self._width = Spring()
+        self._height = Spring()
+        self._open = Spring()       # 1: with the cancel and finish buttons, 0: with the dot
+        self._live = Spring()       # 1: the dot is lit
+        self._shown = Spring()
+        self._controls = self._inside = False
+        self._crossed = 0.0         # when the pointer came in
+        self._label = None
+        self._previous = None       # the state and label that are fading out
         self._buttons = {}          # name -> (x, y, width, height)
         self._hover = self._pressed = None
         self._copy_clicked = self._copied = False
         self._pointer = Pointer()
 
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
-                        | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+                        | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK
+                        | Gdk.EventMask.LEAVE_NOTIFY_MASK)
         self.connect("draw", self._on_draw)
         self.connect("button-press-event", self._on_press)
         self.connect("button-release-event", self._on_release)
-        self.connect("motion-notify-event", lambda _widget, event: self._set_hover(self._button_at(event)))
-        self.connect("leave-notify-event", lambda _widget, _event: self._set_hover(None))
+        self.connect("motion-notify-event", self._on_motion)
+        self.connect("enter-notify-event", self._on_cross)
+        self.connect("leave-notify-event", self._on_cross)
         self.connect("style-updated", lambda _widget: self._layout())
         for signal in ("monitors-changed", "size-changed", "composited-changed"):
             self.get_screen().connect(signal, lambda _screen: self._place())
@@ -202,40 +236,60 @@ class Pill(Gtk.Window):
 
     # State
 
-    def show_state(self, state, text=None, level=0.0, copyable=True):
+    def show_state(self, state, text=None, level=0.0, copyable=True, controls=None):
         entering = state != self.state
+        if entering:
+            self._previous = self.state, self._label
+            self._controls = False
         if entering or state in ("inserted", "failed"):
             self._set_timer(0, None)
             self._entered = time.monotonic()
-            self._message = ""
             self._levels.extendleft([0.0] * len(self._levels))
             self._pressed = None
             self._copy_clicked = self._copied = False
             self._set_hover(None)
-        was_hidden, self.state = self.state == "hidden", state
+        appearing, self.state = entering and self.state == "hidden", state
         self._copyable = copyable
-        message = self._message if text is None else " ".join(text.split())
-        changed, self._message = entering or message != self._message, message
+        self._message = " ".join((text or "").split())
         self._level = min(level, 1.0)
+        reshape = controls is not None and controls != self._controls
+        if reshape:
+            self._controls = controls
 
         if state == "hidden":
-            self._stop_ticking()
-            self.hide()
+            self._close()
             return
         if state == "failed":
             self._stay(COPYABLE_SECONDS if copyable else FAILED_SECONDS)
         elif state == "inserted":
             self._stay(INSERTED_SECONDS)
-        if changed or state == "failed":  # a repeated failure starts with a fresh Copy button
+        if entering or reshape or state in ("inserted", "failed"):
+            if appearing and not self.get_mapped():
+                for spring, value in (self._width, self._size), (self._height, self._size), (self._open, 0), \
+                        (self._live, 1), (self._shown, 0):
+                    spring.jump(value)
             self._layout()
-        else:
+        elif not self._animated():
             self._redraw()
-        if was_hidden or (entering and state == "listening"):
+        if appearing:
             self._place()
         self.show()
         if entering:
             self.get_window().raise_()
         self._start_ticking()
+
+    def _close(self):
+        """Shrink to a circle and fade."""
+        if not self.get_mapped():
+            return
+        self._buttons, self._inside = {}, False
+        self._shape()
+        if self._animated():
+            self._aim(self._size, self._size, 0, self._live.target, 0)
+            self._start_ticking()
+        else:
+            self._stop_ticking()
+            self.hide()
 
     def copied(self):
         """The clipboard was set; confirm it on the button if that is what asked for it."""
@@ -246,7 +300,7 @@ class Pill(Gtk.Window):
 
     def _stay(self, seconds):
         self._stays = time.monotonic() - self._entered + seconds
-        self._set_timer(seconds, self._fade)
+        self._set_timer(seconds, self._hide)
 
     def _set_timer(self, seconds, action):
         if self._timer:
@@ -261,35 +315,30 @@ class Pill(Gtk.Window):
     def _hide(self):
         self.show_state("hidden")
 
-    def _fade(self):
-        if self._animated() and self.get_screen().is_composited():
-            self._set_timer(FADE_SECONDS, self._hide)
-            self._start_ticking()
-        else:
-            self._hide()
-
     # Animation: a tick callback runs only while something moves
 
     def _animated(self):
-        return self.get_settings().get_property("gtk-enable-animations")
+        # Without a compositor the window is cut to its final shape, so nothing can move.
+        return self.get_settings().get_property("gtk-enable-animations") and self.get_screen().is_composited()
+
+    def _springs(self):
+        return self._width, self._height, self._open, self._live, self._shown
+
+    def _aim(self, *targets):
+        for spring, target in zip(self._springs(), targets):
+            if self._animated():
+                spring.target = target
+            else:
+                spring.jump(target)
 
     def _moving(self):
-        if not self._animated():
-            return False
-        elapsed = time.monotonic() - self._entered
-        match self.state:
-            case "listening":
-                return self._level > 0.01 or max(self._levels) > 0.01
-            case "transcribing":
-                return True
-            case "inserted":
-                return elapsed < 0.3 or elapsed >= self._stays
-            case "failed":
-                return elapsed >= self._stays
-        return False
+        return self._animated() and (
+            self.state == "transcribing" or self._level > 0.01 or max(self._levels) > 0.01 or time.monotonic() - self._entered < 0.3
+            or not all(spring.settled() for spring in self._springs()))
 
     def _start_ticking(self):
         if not self._tick and self._moving():
+            self._stepped = time.monotonic()
             self._tick = self.add_tick_callback(self._on_tick)
 
     def _stop_ticking(self):
@@ -298,9 +347,17 @@ class Pill(Gtk.Window):
             self._tick = 0
 
     def _on_tick(self, _widget, _clock):
+        now = time.monotonic()
+        for spring in self._springs():
+            spring.step(min(now - self._stepped, 0.04))
+        self._stepped = now
         # Follow every syllable: up almost at once, down within a few frames.
         shown = self._levels[0]
         self._levels.appendleft(shown + (self._level - shown) * (0.7 if self._level > shown else 0.25))
+        if self.state == "hidden" and self._shown.value < 0.02:
+            self._tick = 0
+            self.hide()
+            return GLib.SOURCE_REMOVE
         moving = self._moving()
         if not moving:
             self._tick = 0
@@ -309,70 +366,47 @@ class Pill(Gtk.Window):
 
     # Geometry
 
-    def _last_words(self, text):
-        words = text[-200:].split(" ")
-        layout = self.create_pango_layout(" ".join(words))
-        while len(words) > 1 and layout.get_pixel_size()[0] > INTERIM_WIDTH:
-            words.pop(0)
-            layout.set_text("… " + " ".join(words), -1)
-        layout.set_ellipsize(Pango.EllipsizeMode.START)  # for a single word that is too long
-        layout.set_width(INTERIM_WIDTH * Pango.SCALE)
-        return layout
-
     def _layout(self):
-        """Measure the current state, and shape the window to its capsule."""
+        """Measure the current state, aim the springs at it, and shape the window to where they will settle."""
         if self.state == "hidden":
             return
-        self._buttons = {}
-        line = self.create_pango_layout("Kivi").get_pixel_size()[1]
-        height = max(44, line + 20)
-        labels = {}
-        match self.state:
-            case "listening":
-                self._label = None
-                width = 18 + BARS_WIDTH + 10 + 26 + 8
-                if self._message:
-                    self._label = self._last_words(self._message)
-                    width += INTERIM_WIDTH + 12
-            case "transcribing":
-                width = 18 + BARS_WIDTH + 18
-            case "inserted":
-                self._label = self.create_pango_layout(self._message or "Inserted")
-                width = 14 + 20 + 6 + self._label.get_pixel_size()[0] + 20
-            case "failed":
-                others = 20 + 7 + 10 + 20
-                if self._copyable:
-                    labels["copy"] = self.create_pango_layout("Copied" if self._copied else "Copy")
-                    # Keep the room for the longer label, so that nothing jumps under the pointer.
-                    button_width = self.create_pango_layout("Copied").get_pixel_size()[0] + 24
-                    others += button_width - 6
-                self._label = self.create_pango_layout(self._message or "Something went wrong")
-                self._label.set_width(min(MESSAGE_WIDTH, CANVAS_WIDTH - 2 * SHADOW - others) * Pango.SCALE)
-                self._label.set_height(-2)
-                self._label.set_wrap(Pango.WrapMode.WORD_CHAR)
-                self._label.set_ellipsize(Pango.EllipsizeMode.END)
-                text_width, text_height = self._label.get_pixel_size()
-                width = others + text_width
-                height = max(height, text_height + 20)
-        self._button_labels = labels
-        x = (CANVAS_WIDTH - width) // 2
-        y = CANVAS_HEIGHT - SHADOW - height
-        self._capsule = x, y, width, height, min(height / 2, 24)
-
-        right = x + width - 8
-        middle = y + height // 2
-        if self.state == "listening":
-            self._buttons["cancel"] = right - 26, middle - 13, 26, 26
-        elif labels:
-            self._buttons["copy"] = right - button_width, middle - (line + 10) // 2, button_width, line + 10
+        size = self._size = height = max(44, self.create_pango_layout("Kivi").get_pixel_size()[1] + 20)
+        self._buttons, self._label = {}, None
+        opened = self.state == "listening" and (self._controls or self._inside)
+        if self.state in ("listening", "transcribing"):
+            width = BARS_WIDTH + (2 * (INSET + BUTTON + 14) if opened else 24 + 8 + 18 + 24)
+        else:
+            self._label = self.create_pango_layout(self._message or "Something went wrong")
+            self._label.set_width(MESSAGE_WIDTH * Pango.SCALE)
+            self._label.set_height(-2 if self.state == "failed" else -1)
+            self._label.set_wrap(Pango.WrapMode.WORD_CHAR)
+            self._label.set_ellipsize(Pango.EllipsizeMode.END)
+            text_width, text_height = self._label.get_pixel_size()
+            width = 20 + 8 + 14 + text_width + (10 + BUTTON + INSET if self._copyable else 22)
+            height = max(height, text_height + 20)
+        width += width % 2
+        left, right = (CANVAS_WIDTH - width) // 2, (CANVAS_WIDTH + width) // 2
+        top = CANVAS_HEIGHT - SHADOW - height // 2 - BUTTON // 2
+        if opened:
+            self._buttons["cancel"] = left + INSET, top, BUTTON, BUTTON
+            self._buttons["finish"] = right - INSET - BUTTON, top, BUTTON, BUTTON
+        elif self._label and self._copyable:
+            self._buttons["copy"] = right - INSET - BUTTON, top, BUTTON, BUTTON
+        self._aim(width, height, opened, self.state in ("listening", "failed"), 1)
         self._shape()
         self.queue_draw()
+        self._start_ticking()
+
+    def _piece(self, width, height):
+        return ((CANVAS_WIDTH - width) / 2, CANVAS_HEIGHT - SHADOW - height, width, height,
+                min(height / 2, self._size / 2))
 
     def _shape(self):
         surface = cairo.ImageSurface(cairo.FORMAT_A1, CANVAS_WIDTH, CANVAS_HEIGHT)
         cr = cairo.Context(surface)
-        capsule_path(cr, *self._capsule)
-        cr.fill()
+        if self.state != "hidden":
+            capsule_path(cr, *self._piece(self._width.target, self._height.target))
+            cr.fill()
         region = Gdk.cairo_region_create_from_surface(surface)
         self.get_window().input_shape_combine_region(region, 0, 0)
         # Without a compositor there is no transparency, so cut the window itself.
@@ -398,8 +432,23 @@ class Pill(Gtk.Window):
         for name, (x, y, width, height) in self._buttons.items():
             if x <= event.x < x + width and y <= event.y < y + height:
                 return name
-        # Only the capsule receives clicks, and all of a failure leads to the window.
-        return "open" if self.state == "failed" else None
+        # Only the capsule receives clicks, and the rest of a message leads to the window.
+        return "open" if self.state in ("inserted", "failed") else None
+
+    def _on_cross(self, _widget, event):
+        if event.mode != Gdk.CrossingMode.NORMAL:
+            return
+        self._inside = event.type == Gdk.EventType.ENTER_NOTIFY
+        self._set_hover(self._button_at(event) if self._inside else None)
+        if self._inside:
+            self._crossed = time.monotonic()
+        if self.state == "listening":
+            self._layout()
+
+    def _on_motion(self, _widget, event):
+        self._set_hover(self._button_at(event))
+        if self.state in ("inserted", "failed"):  # someone is on the way to the button; a resting pointer does not count
+            self._stay(max(HOVER_SECONDS, self._entered + self._stays - time.monotonic()))
 
     def _set_hover(self, name):
         if name != self._hover:
@@ -409,7 +458,9 @@ class Pill(Gtk.Window):
 
     def _on_press(self, _widget, event):
         if event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS:
-            self._pressed = self._button_at(event)
+            # A click on the way in must not hit a button that is only just appearing.
+            surprise = self.state == "listening" and not self._controls and time.monotonic() - self._crossed < 0.25
+            self._pressed = None if surprise else self._button_at(event)
 
     def _on_release(self, _widget, event):
         name, self._pressed = self._pressed, None
@@ -424,112 +475,129 @@ class Pill(Gtk.Window):
     # Drawing
 
     def _redraw(self):
-        x, y, width, height, _radius = self._capsule
-        self.queue_draw_area(x - SHADOW, y - SHADOW, width + 2 * SHADOW, height + 2 * SHADOW)
+        half = math.ceil(max(self._width.value, self._width.target) / 2) + SHADOW + 12
+        height = math.ceil(max(self._height.value, self._height.target)) + 2 * SHADOW + 6
+        self.queue_draw_area(CANVAS_WIDTH // 2 - half, CANVAS_HEIGHT - height, 2 * half, height)
 
     def _on_draw(self, _widget, cr):
         cr.set_operator(cairo.OPERATOR_CLEAR)
         cr.paint()
         cr.set_operator(cairo.OPERATOR_OVER)
-        if self._capsule is None:
-            return True
         elapsed = time.monotonic() - self._entered
         cr.push_group()
-        self._draw_capsule(cr)
-        x, y, _width, height, _radius = self._capsule
+        capsule = x, y, width, height, _radius = self._piece(max(self._width.value, 1), max(self._height.value, 1))
         middle = y + height / 2
-        match self.state:
-            case "listening":
-                self._draw_bars(cr, x + 18, middle, elapsed)
-                if self._label:
-                    self._draw_label(cr, self._label, x + 18 + BARS_WIDTH + 12, middle)
-            case "transcribing":
-                self._draw_wave(cr, x + 18, middle, elapsed)
-            case "inserted":
-                self._draw_check(cr, x + 14 + 10, middle, elapsed)
-                self._draw_label(cr, self._label, x + 14 + 20 + 6, middle)
-            case "failed":
-                cr.set_source_rgb(*AMBER)
-                cr.arc(x + 20 + 3.5, middle, 3.5, 0, 2 * math.pi)
-                cr.fill()
-                self._draw_label(cr, self._label, x + 20 + 7 + 10, middle)
-        self._draw_buttons(cr)
+        self._draw_capsule(cr, capsule)
+        capsule_path(cr, *capsule)
+        cr.clip()
+        opened = min(1.0, max(0.0, self._open.value))
+        if opened < 1:
+            live = min(1.0, max(0.0, self._live.value))
+            cr.set_source_rgba(*(a + (b - a) * live for a, b in zip(GRAY, RED)), 1 - opened)
+            cr.arc(x + (24 if self._label is None else 20) + 4, middle, 4, 0, 2 * math.pi)
+            cr.fill()
+        if opened:
+            self._draw_button(cr, "cancel", x + INSET + BUTTON / 2, middle, opened)
+            self._draw_button(cr, "finish", x + width - INSET - BUTTON / 2, middle, opened)
+        fade = min(1.0, elapsed / CROSSFADE_SECONDS) if self._animated() else 1.0
+        if fade < 1 and self._previous:
+            self._draw_contents(cr, *self._previous, capsule, opened, elapsed, max(0.0, 1 - 2 * fade))
+        # A pill that goes away keeps what it showed.
+        state, label = self._previous if self.state == "hidden" and self._previous else (self.state, self._label)
+        self._draw_contents(cr, state, label, capsule, opened, elapsed, fade)
         cr.pop_group_to_source()
-        fading = self.state in ("inserted", "failed") and self._animated() and self.get_screen().is_composited()
-        cr.paint_with_alpha(max(0.0, 1 - max(0.0, elapsed - self._stays) / FADE_SECONDS) if fading else 1.0)
+        cr.paint_with_alpha(min(1.0, max(0.0, self._shown.value)))
         return True
 
-    def _draw_capsule(self, cr):
-        x, y, width, height, radius = self._capsule
+    def _draw_contents(self, cr, state, label, capsule, opened, elapsed, alpha):
+        x, y, width, height, _radius = capsule
+        middle = y + height / 2
+        cr.push_group()
+        if state in ("listening", "transcribing"):
+            left = x + 24 + 8 + 18
+            left += (x + (width - BARS_WIDTH) / 2 - left) * opened
+            self._draw_bars(cr, left, middle, elapsed, state == "transcribing")
+        elif label and state != "hidden":
+            self._draw_label(cr, label, x + 20 + 8 + 14, middle)
+            if "copy" in self._buttons:
+                self._draw_button(cr, "copy", x + width - INSET - BUTTON / 2, middle, 1)
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(alpha)
+
+    def _draw_capsule(self, cr, capsule):
+        x, y, width, height, radius = capsule
         if self.get_screen().is_composited():
-            cr.set_source_rgba(0, 0, 0, 0.035)
-            for spread in range(SHADOW - 3, 0, -2):
+            cr.set_source_rgba(0, 0, 0, 0.03)
+            for spread in range(SHADOW - 4, 0, -2):
                 capsule_path(cr, x - spread, y - spread + 2, width + 2 * spread, height + 2 * spread, radius + spread)
                 cr.fill()
-        capsule_path(cr, x, y, width, height, radius)
-        cr.set_source_rgb(*FOREST)
+        capsule_path(cr, *capsule)
+        cr.set_source_rgb(*BODY)
         cr.fill()
         capsule_path(cr, x + 0.5, y + 0.5, width - 1, height - 1, radius - 0.5)
-        cr.set_source_rgba(*LEAF, 0.22)
+        cr.set_source_rgba(1, 1, 1, 0.13)
         cr.set_line_width(1)
         cr.stroke()
 
-    def _draw_label(self, cr, layout, x, middle, color=CREAM):
-        cr.set_source_rgb(*color)
-        cr.move_to(x, round(middle - layout.get_pixel_size()[1] / 2))
-        PangoCairo.show_layout(cr, layout)
-
-    def _draw_bars(self, cr, x, middle, elapsed):
-        animated = self._animated()
-        for i, size in enumerate(BARS):
-            level = self._level
-            if animated:
-                level = self._levels[abs(i - TALLEST) * RIPPLE_FRAMES] * (0.85 + 0.15 * math.sin(elapsed * 11 + i * 2.1))
-            self._draw_bar(cr, x, middle, i, size * level ** 0.7)  # soft speech should show too
-
-    def _draw_wave(self, cr, x, middle, elapsed):
-        for i, size in enumerate(BARS):
-            swell = 0.5 + 0.5 * math.sin(elapsed * 6 - i * 0.7) if self._animated() else 0.5
-            self._draw_bar(cr, x, middle, i, size * (0.2 + 0.3 * swell), 0.4 + 0.6 * swell)
-
-    def _draw_bar(self, cr, x, middle, i, size, alpha=1.0):
-        half = max(BAR_WIDTH / 2, BAR_REACH * size)
-        capsule_path(cr, x + i * BAR_STEP, middle - half, BAR_WIDTH, 2 * half, BAR_WIDTH / 2)
-        cr.set_source_rgba(*LEAF, alpha)
+    def _draw_button(self, cr, name, x, middle, shown):
+        """`shown` from 0 to 1: the button grows as it appears."""
+        cr.push_group()
+        cr.translate(x, middle)
+        cr.scale(0.5 + 0.5 * shown, 0.5 + 0.5 * shown)
+        cr.arc(0, 0, BUTTON / 2, 0, 2 * math.pi)
+        hover = name == self._hover
+        if name == "finish":
+            cr.set_source_rgb(*((0.82, 0.91, 0.67) if hover else LEAF))
+        else:
+            cr.set_source_rgba(1, 1, 1, 0.26 if hover else 0.15)
         cr.fill()
-
-    def _draw_check(self, cr, x, middle, elapsed):
-        progress = min(1.0, elapsed / 0.25) if self._animated() else 1.0
-        cr.set_source_rgb(*LEAF)
-        cr.set_line_width(2.2)
+        cr.set_source_rgb(*(BODY if name == "finish" else CREAM))
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        first, second = min(1.0, progress * 3), max(0.0, progress * 1.5 - 0.5)
-        cr.move_to(x - 4.5, middle + 0.3)
-        cr.line_to(x - 4.5 + 3.1 * first, middle + 0.3 + 3.2 * first)
-        if second:
-            cr.line_to(x - 1.4 + 6.2 * second, middle + 3.5 - 7 * second)
-        cr.stroke()
-
-    def _draw_buttons(self, cr):
-        for name, (x, y, width, height) in self._buttons.items():
-            hover = name == self._hover
-            label = self._button_labels.get(name)
-            if label or hover:
-                capsule_path(cr, x, y, width, height, height / 2)
-                cr.set_source_rgba(*LEAF, 0.32 if hover and label else 0.18)
-                cr.fill()
-            if label:
-                self._draw_label(cr, label, x + (width - label.get_pixel_size()[0]) / 2, y + height / 2)
-                continue
-            cr.set_source_rgb(*(CREAM if hover else MUTED))
-            cr.set_line_width(1.8)
-            cr.set_line_cap(cairo.LINE_CAP_ROUND)
-            center_x, center_y = x + width / 2, y + height / 2
+        cr.set_line_width(2)
+        if name == "cancel":
             for slope in (-1, 1):
-                cr.move_to(center_x - 4, center_y - 4 * slope)
-                cr.line_to(center_x + 4, center_y + 4 * slope)
-            cr.stroke()
+                cr.move_to(-4.5, -4.5 * slope)
+                cr.line_to(4.5, 4.5 * slope)
+        elif name == "finish" or self._copied:
+            cr.move_to(-5.5, 0.5)
+            cr.line_to(-1.8, 4.5)
+            cr.line_to(5.5, -4.5)
+        else:
+            cr.set_line_width(1.6)
+            capsule_path(cr, -1.8, -1.8, 8, 8, 2)
+            cr.new_sub_path()
+            cr.move_to(-4, 2)
+            cr.curve_to(-5.6, 2, -6.2, 1.4, -6.2, 0)
+            cr.line_to(-6.2, -4)
+            cr.curve_to(-6.2, -5.6, -5.6, -6.2, -4, -6.2)
+            cr.line_to(0, -6.2)
+            cr.curve_to(1.4, -6.2, 2, -5.6, 2, -4)
+        cr.stroke()
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(shown)
+
+    def _draw_label(self, cr, layout, x, middle):
+        cr.set_source_rgb(*CREAM)
+        cr.move_to(round(x), round(middle - layout.get_pixel_size()[1] / 2))
+        PangoCairo.show_layout(cr, layout)
+
+    def _draw_bars(self, cr, x, middle, elapsed, waiting):
+        animated = self._animated()
+        cr.set_source_rgb(*LEAF)
+        for i, size in enumerate(BARS):
+            if waiting:  # a wave runs through
+                swell = 0.5 + 0.5 * math.sin(elapsed * 7 - i * 0.9) if animated else 0.5
+                part = 0.12 + 0.5 * swell
+            else:
+                level = self._level
+                if animated:
+                    level = self._levels[abs(i - len(BARS) // 2) * RIPPLE_FRAMES]
+                    level *= 0.85 + 0.15 * math.sin(elapsed * 11 + i * 2.1)
+                part = size * (0.3 + 0.7 * level ** 0.7)  # soft speech should show too
+            half = max(BAR_WIDTH / 2, BAR_REACH * part)
+            capsule_path(cr, x + i * BAR_STEP, middle - half, BAR_WIDTH, 2 * half, BAR_WIDTH / 2)
+            cr.fill()
 
 
 class Tray:
@@ -590,7 +658,7 @@ class Helper:
             self.clipboard.copy(message["copy"], done)
         else:
             self.pill.show_state(message["state"], message.get("text"), message.get("level", 0.0),
-                                 message.get("copyable", True))
+                                 message.get("copyable", True), message.get("controls"))
             self.tray.show_state(message["state"])
 
 

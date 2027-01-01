@@ -83,11 +83,12 @@ the GNOME keyring (libsecret), tests pass a dict-backed one.
 ### `kivi/pill.py` (GTK 3, separate process, JSON lines)
 
 stdin:
-`{"state": "listening|transcribing|inserted|failed|hidden", "text": "", "level": 0.0}` and `{"copy": "text", "id": 7}`.
-`failed` fades after 2.5 s, or 5 s when it has a Copy button; clicking it opens the window; `inserted` fades after about 1 s
-and says "Inserted" unless it is given a text. `"copyable": false` leaves out the Copy button of `failed`.
+`{"state": "listening|transcribing|inserted|failed|hidden", "text": "", "level": 0.0, "copyable": true, "controls": false}`
+and `{"copy": "text", "id": 7}`. `controls` shows the cancel and finish buttons while listening; pointing at the pill does
+so too. `inserted` shows the text and fades after 2.5 s, `failed` after 2.5 s or 5 s when `copyable`, which adds a copy
+button to both. Both stay while the pointer moves over them, and clicking them opens the window.
 
-stdout: `{"event": "ready|copied|copy|open|cancel|toggle|quit", "id": 7}`. `copied` means the clipboard is owned
+stdout: `{"event": "ready|copied|copy|open|cancel|finish|toggle|quit", "id": 7}`. `copied` means the clipboard is owned
 and serving the text. The helper exits when stdin closes. It never takes keyboard focus.
 
 ### `kivi/app.py`

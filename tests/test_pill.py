@@ -4,6 +4,7 @@ import json
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -223,10 +224,12 @@ class WindowTest(PillTest):
         self.addCleanup(below.kill)
         xid = below.stdout.readline().strip()
         self.x("xdotool", "windowfocus", "--sync", xid)
-        self.show(state="listening")
+        self.show(state="listening", controls=True)
         left, top, right, bottom = self.capsule()
-        self.click(right - 21, (top + bottom) // 2)
+        self.click(left + 22, (top + bottom) // 2)
         self.assertEqual(self.event(), {"event": "cancel"})
+        self.click(right - 22, (top + bottom) // 2)
+        self.assertEqual(self.event(), {"event": "finish"})
         self.click(left - 6, bottom - 10)  # inside the pill's window, beside its capsule
         self.click(left + 1, top + 1)      # outside the rounded corner
         # GTK hands a toplevel each event twice.
@@ -241,7 +244,7 @@ class WindowTest(PillTest):
         middle = (top + bottom) // 2
         self.click(left - 5, middle)
         self.assertIsNone(self.event(0.3))
-        self.click(right - 40, middle)
+        self.click(right - 22, middle)
         self.assertEqual(self.event(), {"event": "copy"})
         self.assertTrue(self.window())
         self.show(state="failed", text="You are offline")
@@ -254,12 +257,14 @@ class WindowTest(PillTest):
         left, _, right, _ = self.capsule()
         self.show(state="failed", text="You are offline", copyable=False)
         narrow_left, top, narrow_right, bottom = self.capsule()
-        self.assertLess(narrow_right - narrow_left, right - left - 40)
+        self.assertLess(narrow_right - narrow_left, right - left - 20)
         self.click(narrow_right - 40, (top + bottom) // 2)
         self.assertEqual(self.event(), {"event": "open"})
 
     def test_messages_go_away_by_themselves(self):
-        self.show(state="inserted")
+        self.show(state="inserted", text="Hello")
+        time.sleep(1.8)
+        self.assertTrue(self.window())
         self.wait(lambda: not self.window(), 1.5)
         self.show(state="failed", text="No speech was heard", copyable=False)
         time.sleep(1.8)
@@ -274,21 +279,67 @@ class WindowTest(PillTest):
     def test_a_new_take_replaces_the_timer_of_the_last(self):
         self.show(state="inserted")
         self.send(state="listening")
-        time.sleep(1.5)
+        time.sleep(3)
         self.assertTrue(self.window())
+
+    def test_pointing_at_it(self):
+        self.show(state="listening")
+        left, top, right, bottom = self.capsule()
+        middle = (top + bottom) // 2
+        self.click(left + 22, middle)           # shows the buttons, and there is nothing to click yet
+        self.assertIsNone(self.event(0.3))
+        wide_left, _, wide_right, _ = self.capsule()
+        self.assertGreater(wide_right - wide_left, right - left + 20)
+        self.click(wide_right - 22, middle)
+        self.assertEqual(self.event(), {"event": "finish"})
+        self.send(state="inserted", text="Hello")
+        for step in range(16):                  # stays while the pointer moves over it
+            self.x("xdotool", "mousemove", str(630 + step), str(middle))
+            time.sleep(0.2)
+        self.assertTrue(self.window())
+        self.wait(lambda: not self.window(), 2.5)
 
     def test_no_cpu_when_nothing_moves(self):
         time.sleep(1)
         self.assertLessEqual(self.cpu(2), 0.02)
         self.show(state="listening", level=0.7)
-        self.assertGreater(self.cpu(1), 0)
-        self.send(state="listening", level=0)
-        time.sleep(1.5)
-        self.assertLessEqual(self.cpu(1.5), 0.02)
         self.show(state="transcribing")
         self.send(state="hidden")
         self.wait(lambda: not self.window())
         self.assertLessEqual(self.cpu(2), 0.02)
+
+
+@unittest.skipUnless(shutil.which("picom"), "needs picom")
+class CompositedTest(PillTest):
+    """With a compositor, as on a real desktop, the pill moves."""
+
+    def prepare(self):
+        compositor = subprocess.Popen(["picom", "--backend", "xrender", "--config", "/dev/null"], env=self.env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(compositor.wait)
+        self.addCleanup(compositor.terminate)
+        time.sleep(0.5)
+
+    def test_moves_only_while_visible(self):
+        self.show(state="listening", level=0.7)
+        self.assertGreater(self.cpu(2), 0)
+        self.send(state="transcribing")
+        self.send(state="inserted")
+        self.wait(lambda: not self.window(), 4)
+        self.assertLessEqual(self.cpu(1.5), 0.02)
+        self.show(state="failed", text="You are offline")
+        time.sleep(1)
+        self.assertLessEqual(self.cpu(1.5), 0.02)
+
+    def test_a_take_during_the_farewell(self):
+        self.show(state="listening")
+        self.send(state="hidden")
+        time.sleep(0.05)
+        self.show(state="listening", controls=True)
+        time.sleep(0.6)
+        self.assertTrue(self.window())
+        self.click(587, 674)
+        self.assertEqual(self.event(), {"event": "cancel"})
 
 
 class NoAnimationTest(PillTest):

@@ -71,7 +71,6 @@ class Dictation:
         self.pcm = bytearray()
         self.started = time.monotonic()
         self.interim = ""
-        self.level = 0.0
         self.limit = seconds_limit
 
     @property
@@ -199,7 +198,7 @@ class App(Adw.Application):
             on_error=lambda message: GLib.idle_add(self._on_mic_error, dictation, message))
         self.current = dictation
         self.hands_free = self.hotkey.listening = hands_free
-        self._show_listening()
+        self.pill.send(state="listening", controls=hands_free)
         self.recorder.start(self.settings.microphone)
         self._sound("device-added")
 
@@ -232,7 +231,6 @@ class App(Adw.Application):
     def _on_level(self, dictation, level):
         if dictation is not self.current:
             return
-        dictation.level = level
         if dictation.seconds > dictation.limit:
             self.finish()
         else:
@@ -240,8 +238,6 @@ class App(Adw.Application):
 
     def _on_interim(self, dictation, text):
         dictation.interim = text
-        if dictation is self.current:
-            self._show_listening()
 
     def _on_mic_error(self, dictation, message):
         if dictation is not self.current:
@@ -251,9 +247,6 @@ class App(Adw.Application):
         else:
             self.cancel()
             self.pill.send(state="failed", text=message, copyable=False)
-
-    def _show_listening(self):
-        self.pill.send(state="listening", text=self.current.interim, level=round(self.current.level, 3))
 
     def _transcribed(self, dictation, result, error):
         if error:
@@ -277,12 +270,12 @@ class App(Adw.Application):
     def _insert(self, text, row):
         def copied(ok):
             if ok:
-                threading.Thread(target=self._paste, args=(row,), daemon=True).start()
+                threading.Thread(target=self._paste, args=(text, row), daemon=True).start()
             else:
                 self._show_unless_busy(state="failed", text="Couldn’t reach the clipboard. Open Kivi to copy the text.")
         self.copy(text, copied)
 
-    def _paste(self, row):
+    def _paste(self, text, row):
         time.sleep(CLIPBOARD_SETTLE)
         app = insert.focused_app()
         try:
@@ -290,12 +283,12 @@ class App(Adw.Application):
         except OSError:
             GLib.idle_add(self._show_unless_busy_dict, {"state": "failed", "text": "Copied. Press Ctrl+V to paste.", "copyable": False})
             return
-        GLib.idle_add(self._inserted, row)
+        GLib.idle_add(self._inserted, text, row)
 
-    def _inserted(self, row):
+    def _inserted(self, text, row):
         self.store.update(row, status="inserted")
         self._refresh()
-        self._show_unless_busy(state="inserted")
+        self._show_unless_busy(state="inserted", text=text[:200])
 
     def _show_unless_busy(self, **message):
         if self.current is None:
@@ -343,7 +336,7 @@ class App(Adw.Application):
 
     def _retry_copied(self, ok):
         if ok:
-            self._show_unless_busy(state="inserted", text="Copied")
+            self._show_unless_busy(state="inserted", text="Copied", copyable=False)
         else:
             self._show_unless_busy(state="failed", text="Transcribed. Open Kivi to copy the text.")
 
@@ -401,6 +394,9 @@ class App(Adw.Application):
                 self.show_window()
             case "cancel":
                 self.cancel()
+            case "finish":
+                if self.current:
+                    self.finish()
             case "toggle":
                 self.toggle()
             case "quit":
